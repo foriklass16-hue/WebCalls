@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VoiceCall - SSO Звонилка</title>
+    <style>
+        body { font-family: sans-serif; background: #0f172a; color: white; margin: 0; padding: 20px; display: flex; flex-direction: column; align-items: center; }
+        .container { max-width: 600px; width: 100%; }
+        .card { background: #1e293b; padding: 24px; border-radius: 16px; margin-bottom: 20px; }
+        button { padding: 12px 24px; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; }
+        .btn-primary { background: #3b82f6; color: white; }
+        .btn-danger { background: #ef4444; color: white; }
+        .btn-success { background: #10b981; color: white; }
+        input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: white; }
+        .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.8); display: none; align-items: center; justify-content: center; z-index: 1000; }
+        .modal-content { background: #1e293b; padding: 32px; border-radius: 16px; text-align: center; max-width: 400px; width: 90%; }
+        .code { font-size: 48px; font-weight: 700; letter-spacing: 8px; padding: 20px; background: #0f172a; border-radius: 12px; font-family: monospace; margin: 20px 0; }
+        .contact-list { list-style: none; padding: 0; }
+        .contact-list li { padding: 12px; background: #334155; margin-bottom: 8px; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; }
+        .status { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }
+        .online { background: #10b981; }
+        .offline { background: #ef4444; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>📞 VoiceCall</h1>
+        
+        <div id="login-section" class="card">
+            <h2>Авторизация</h2>
+            <p><span class="status offline" id="config-status"></span><span id="config-status-text">Загрузка конфига...</span></p>
+            <button class="btn-primary" onclick="loginWithSSO()" id="login-btn" disabled>🔐 Войти через SSO</button>
+        </div>
+
+        <div id="app-section" class="card" style="display: none;">
+            <h2>Звонилка</h2>
+            <p id="user-info"></p>
+            <button class="btn-danger" onclick="logout()">Выйти</button>
+            
+            <h3 style="margin-top: 20px;">Создать комнату</h3>
+            <div style="display: flex; gap: 10px; margin-bottom: 20px;">
+                <input type="text" id="call-id" placeholder="ID комнаты (оставь пустым для автогенерации)">
+                <button class="btn-success" onclick="createCall()">Создать</button>
+            </div>
+
+            <h3>Контакты</h3>
+            <ul id="contacts" class="contact-list">
+                <li>Загрузка...</li>
+            </ul>
+        </div>
+    </div>
+
+    <div id="call-modal" class="modal">
+        <div class="modal-content">
+            <h2 id="call-status">Соединение...</h2>
+            <p>ID комнаты: <strong id="current-call-id" style="color:#10b981;"></strong></p>
+            <p>Передайте этот ID другу, чтобы он подключился</p>
+            <audio id="remote-audio" autoplay></audio>
+            <button class="btn-danger" onclick="endCall()">Завершить звонок</button>
+        </div>
+    </div>
+
+    <div id="sso-modal" class="modal">
+        <div class="modal-content">
+            <h2>🔐 Авторизация</h2>
+            <p>Откроется окно SSO. Введите туда этот код:</p>
+            <div class="code" id="sso-code"></div>
+            <button class="btn-danger" onclick="cancelSSO()">Отменить</button>
+        </div>
+    </div>
+
+    <script>
+        let CONFIG = null;
+        let ssoPopup = null;
+        let ssoWs = null;
+        let pc = null;
+        let ws = null;
+        let localStream = null;
+
+        async function init() {
+            try {
+                const res = await fetch('/api/config');
+                if (!res.ok) throw new Error('Config fetch failed');
+                CONFIG = await res.json();
+                
+                document.getElementById('config-status').classList.remove('offline');
+                document.getElementById('config-status').classList.add('online');
+                document.getElementById('config-status-text').innerText = 'Конфиг загружен';
+                document.getElementById('login-btn').disabled = false;
+                
+                if (localStorage.getItem('sso_token')) {
+                    showApp();
+                }
+            } catch (e) {
+                document.getElementById('config-status-text').innerText = 'Ошибка загрузки конфига';
+                console.error(e);
+            }
+        }
+
+        async function loginWithSSO() {
+            if (!CONFIG) return alert('Конфиг не загружен');
+            
+            try {
+                const res = await fetch('/sso/request', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ scopes: CONFIG.scopes }),
+                });
+                
+                if (!res.ok) throw new Error('Не удалось начать вход');
+                
+                const { code, session_id } = await res.json();
+
+                ssoPopup = window.open(CONFIG.sso_url + '/app#/code', 'sso_popup', 'width=500,height=750');
+                document.getElementById('sso-code').innerText = code;
+                document.getElementById('sso-modal').style.display = 'flex';
+
+                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                ssoWs = new WebSocket(protocol + '//' + window.location.host + '/sso/ws/' + session_id);
+                
+                ssoWs.onmessage = (event) => {
+                    const data = JSON.parse(event.data);
+                    if (data.type === 'approved') {
+                        onSSOSuccess(data);
+                    } else if (data.type === 'rejected') {
+                        alert('Вход отклонён');
+                        cancelSSO();
+                    }
+                };
+                
+                ssoWs.onerror = (err) => {
+                    console.error('WS error', err);
+                    alert('Ошибка WebSocket соединения');
+                };
+            } catch (err) {
+                alert('Ошибка: ' + err.message);
+            }
+        }
+
+        function onSSOSuccess(data) {
+            localStorage.setItem('sso_token', data.auth_token);
+            localStorage.setItem('sso_user', JSON.stringify(data.user));
+            cancelSSO();
+            showApp();
+        }
+
+        function cancelSSO() {
+            document.getElementById('sso-modal').style.display = 'none';
+            if (ssoPopup) { ssoPopup.close(); ssoPopup = null; }
+            if (ssoWs) { ssoWs.close(); ssoWs = null; }
+        }
+
+        function logout() {
+            localStorage.removeItem('sso_token');
+            localStorage.removeItem('sso_user');
+            document.getElementById('login-section').style.display = 'block';
+            document.getElementById('app-section').style.display = 'none';
+        }
+
+        async function showApp() {
+            document.getElementById('login-section').style.display = 'none';
+            document.getElementById('app-section').style.display = 'block';
+            
+            const user = JSON.parse(localStorage.getItem('sso_user') || '{}');
+            document.getElementById('user-info').innerText = 'Привет, ' + (user.name || user.email || 'User') + '!';
+            
+            await loadContacts();
+        }
+
+        async function loadContacts() {
+            const token = localStorage.getItem('sso_token');
+            try {
+                const res = await fetch('/api/contacts', {
+                    headers: { 'Authorization': 'Bearer ' + token }
+                });
+                if (!res.ok) throw new Error('Ошибка');
+                const contacts = await res.json();
+                
+                const list = document.getElementById('contacts');
+                list.innerHTML = '';
+                if (contacts.length === 0) {
+                    list.innerHTML = '<li>Нет контактов в SSO</li>';
+                    return;
+                }
+                contacts.forEach(c => {
+                    const li = document.createElement('li');
+                    const name = c.name || c.username || c.id;
+                    const safeName = name.replace(/'/g, "\\'");
+                    li.innerHTML = '<span>' + name + '</span><button class="btn-success" onclick="callContact(\'' + c.id + '\', \'' + safeName + '\')">📞 Позвонить</button>';
+                    list.appendChild(li);
+                });
+            } catch (err) {
+                document.getElementById('contacts').innerHTML = '<li>Ошибка загрузки контактов</li>';
+            }
+        }
+
+        async function createCall() {
+            const callId = document.getElementById('call-id').value || 'room_' + Math.random().toString(36).substr(2, 6);
+            document.getElementById('call-id').value = callId;
+            await startCall(callId, true);
+        }
+
+        function callContact(userId, userName) {
+            const callId = 'call_' + userId + '_' + Date.now();
+            alert('Создана комната для звонка ' + userName + '.\nПередайте ему ID: ' + callId);
+            startCall(callId, true);
+        }
+
+        async function startCall(callId, isInitiator) {
+            document.getElementById('call-modal').style.display = 'flex';
+            document.getElementById('current-call-id').innerText = callId;
+            document.getElementById('call-status').innerText = 'Подключение...';
+
+            // Закрываем предыдущее соединение, если есть
+            if (ws) ws.close();
+            if (pc) pc.close();
+
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            ws = new WebSocket(protocol + '//' + window.location.host + '/ws/' + callId);
+
+            // Получаем локальный аудиопоток
+            try {
+                localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            } catch (e) {
+                alert('Нет доступа к микрофону');
+                endCall();
+                return;
+            }
+
+            pc = new RTCPeerConnection({
+                iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+            });
+
+            // Добавляем локальные треки
+            localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+            // Удалённый аудио
+            pc.ontrack = (event) => {
+                const remoteAudio = document.getElementById('remote-audio');
+                if (remoteAudio.srcObject !== event.streams[0]) {
+                    remoteAudio.srcObject = event.streams[0];
+                }
+            };
+
+            // ICE кандидаты
+            pc.onicecandidate = (event) => {
+                if (event.candidate && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'ice-candidate', candidate: event.candidate }));
+                }
+            };
+
+            // Обработка сообщений от WebSocket
+            ws.onmessage = async (event) => {
+                const msg = JSON.parse(event.data);
+                if (msg.type === 'offer') {
+                    await pc.setRemoteDescription(new RTCSessionDescription(msg));
+                    const answer = await pc.createAnswer();
+                    await pc.setLocalDescription(answer);
+                    ws.send(JSON.stringify({ type: 'answer', sdp: pc.localDescription }));
+                } else if (msg.type === 'answer') {
+                    await pc.setRemoteDescription(new RTCSessionDescription(msg));
+                } else if (msg.type === 'ice-candidate') {
+                    if (msg.candidate) {
+                        try {
+                            await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+                        } catch (e) {
+                            console.error('Ошибка добавления ICE кандидата', e);
+                        }
+                    }
+                }
+                document.getElementById('call-status').innerText = 'Разговор...';
+            };
+
+            ws.onerror = (err) => {
+                console.error('WebSocket ошибка', err);
+                alert('Ошибка сигнального соединения');
+                endCall();
+            };
+
+            ws.onclose = () => {
+                endCall();
+            };
+
+            // Если инициатор — создаём offer
+            if (isInitiator) {
+                const offer = await pc.createOffer();
+                await pc.setLocalDescription(offer);
+                ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription }));
+            }
+        }
+
+        function endCall() {
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+            if (pc) {
+                pc.close();
+                pc = null;
+            }
+            if (localStream) {
+                localStream.getTracks().forEach(track => track.stop());
+                localStream = null;
+            }
+            document.getElementById('call-modal').style.display = 'none';
+            document.getElementById('remote-audio').srcObject = null;
+        }
+
+        // Запуск инициализации при загрузке
+        init();
+    </script>
+</body>
+</html>
